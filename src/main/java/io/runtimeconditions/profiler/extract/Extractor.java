@@ -6,18 +6,24 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sun.source.tree.AnnotatedTypeTree;
 import com.sun.source.tree.BinaryTree;
 import com.sun.source.tree.BlockTree;
+import com.sun.source.tree.CatchTree;
 import com.sun.source.tree.ClassTree;
 import com.sun.source.tree.CompilationUnitTree;
+import com.sun.source.tree.EnhancedForLoopTree;
 import com.sun.source.tree.ExpressionTree;
+import com.sun.source.tree.ForLoopTree;
 import com.sun.source.tree.IdentifierTree;
+import com.sun.source.tree.LambdaExpressionTree;
 import com.sun.source.tree.LiteralTree;
 import com.sun.source.tree.MemberSelectTree;
 import com.sun.source.tree.MethodInvocationTree;
+import com.sun.source.tree.MethodTree;
 import com.sun.source.tree.NewClassTree;
 import com.sun.source.tree.ParameterizedTypeTree;
 import com.sun.source.tree.ParenthesizedTree;
 import com.sun.source.tree.StatementTree;
 import com.sun.source.tree.Tree;
+import com.sun.source.tree.TryTree;
 import com.sun.source.tree.TypeCastTree;
 import com.sun.source.tree.UnaryTree;
 import com.sun.source.tree.VariableTree;
@@ -808,23 +814,40 @@ public final class Extractor {
         return null;
     }
 
+    /**
+     * Finds what a variable name refers to by checking its declarations from the current usage outward.
+     * The nearest declaration takes priority, just like in Java. For example, a local variable, parameter,
+     * or loop variable can hide a field with the same name.
+     * A value is resolved only if the nearest declaration is a final local variable with an initializer,
+     * a final field, or a static import. If the nearest declaration is anything else, the value is treated
+     * as unknown, and the search stops instead of checking outer declarations.
+     */
     private Constant simpleConstant(String name, SourceFile source, TreePath scope) {
-        for (TreePath path = scope; path != null; path = path.getParentPath()) {
+        Tree child = null; // the node we came from, so that a block only counts the locals declared before it
+        for (TreePath path = scope; path != null; child = path.getLeaf(), path = path.getParentPath()) {
             Tree leaf = path.getLeaf();
             if (leaf instanceof BlockTree block) {
-                for (StatementTree statement : block.getStatements()) {
-                    if (statement instanceof VariableTree variable && variable.getName().contentEquals(name) && isFinal(variable)
-                            && variable.getInitializer() != null) {
-                        return new Constant(variable.getInitializer(), source, path);
-                    }
+                // A local variable declared earlier in this block. It is a constant only if it is final and has a
+                // value; any other local of this name (not final, or no initializer) hides the field, so stop.
+                VariableTree local = localBefore(block.getStatements(), child, name);
+                if (local != null) {
+                    boolean constant = isFinal(local) && local.getInitializer() != null;
+                    return constant ? new Constant(local.getInitializer(), source, new TreePath(path, local)) : null;
                 }
             } else if (leaf instanceof ClassTree type) {
+                // A field of an enclosing class. If it is a constant we are done. If this class has no such field,
+                // keep walking out, because the name may belong to an outer class.
                 Constant found = fieldOf(type, name);
                 if (found != null) {
                     return found;
                 }
+            } else if (declaresName(leaf, name)) {
+                // A parameter, loop variable, catch parameter or try resource of this name. Its value is only known
+                // when the code runs, and it hides any field, so the name is not a constant.
+                return null;
             }
         }
+        // Nothing in the code around the use declares the name, so it may be a static import of a constant.
         for (SourceFile.Import item : source.imports) {
             if (!item.isStatic() || !(item.onDemand() || item.name().equals(name))) {
                 continue;
@@ -838,6 +861,47 @@ public final class Extractor {
             }
         }
         return null;
+    }
+
+    /** The local variable the name refers to in a block: the last one declared before the statement being read. */
+    private static VariableTree localBefore(List<? extends StatementTree> statements, Tree until, String name) {
+        VariableTree found = null;
+        for (StatementTree statement : statements) {
+            if (statement == until) {
+                break;
+            }
+            if (statement instanceof VariableTree variable && variable.getName().contentEquals(name)) {
+                found = variable;
+            }
+        }
+        return found;
+    }
+
+    /** Whether this node brings a variable of the given name into scope for the code inside it (other than a block's locals). */
+    private static boolean declaresName(Tree node, String name) {
+        if (node instanceof MethodTree method) {
+            return declares(method.getParameters(), name);
+        }
+        if (node instanceof LambdaExpressionTree lambda) {
+            return declares(lambda.getParameters(), name);
+        }
+        if (node instanceof ForLoopTree loop) {
+            return declares(loop.getInitializer(), name);
+        }
+        if (node instanceof EnhancedForLoopTree loop) {
+            return loop.getVariable().getName().contentEquals(name);
+        }
+        if (node instanceof CatchTree handler) {
+            return handler.getParameter().getName().contentEquals(name);
+        }
+        if (node instanceof TryTree attempt) {
+            return declares(attempt.getResources(), name);
+        }
+        return false;
+    }
+
+    private static boolean declares(List<? extends Tree> variables, String name) {
+        return variables.stream().anyMatch(item -> item instanceof VariableTree variable && variable.getName().contentEquals(name));
     }
 
     private Constant fieldOf(ClassTree type, String name) {
