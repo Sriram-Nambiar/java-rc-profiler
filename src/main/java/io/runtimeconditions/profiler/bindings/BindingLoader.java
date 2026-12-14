@@ -119,7 +119,7 @@ public final class BindingLoader {
 
     /** A definition id may be written with or without the trailing definition file name; both name one release. */
     static boolean extensionIdMatches(String definitionId, String manifestId) {
-        return definitionId.equals(manifestId) || manifestId.startsWith(definitionId) && manifestId.endsWith("/runtimeconditions.extension.yaml");
+        return definitionId.equals(manifestId);
     }
 
     private static void verifyJarIdentity(ResourceRoot root, JsonNode pkg, String where) {
